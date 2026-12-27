@@ -70,8 +70,9 @@ pub struct DFSPHSolver<
     min_neighbors_for_divergence_solve: usize,
     alphas: Vec<Vec<Real>>,
     densities: Vec<Vec<Real>>,
-    predicted_densities: Vec<Vec<Real>>,
-    divergences: Vec<Vec<Real>>,
+    // The divergence and pressure passes are sequential. Each computes one
+    // multiplier per particle and reuses it for all neighboring contacts.
+    coefficients: Vec<Vec<Real>>,
     velocity_changes: Vec<Vec<Vector<Real>>>,
     phantoms: PhantomData<(KernelDensity, KernelGradient)>,
 }
@@ -94,8 +95,7 @@ where
             min_neighbors_for_divergence_solve: if DIM == 2 { 6 } else { 20 },
             alphas: Vec::new(),
             densities: Vec::new(),
-            predicted_densities: Vec::new(),
-            divergences: Vec::new(),
+            coefficients: Vec::new(),
             velocity_changes: Vec::new(),
             phantoms: PhantomData,
         }
@@ -169,51 +169,56 @@ where
     ) -> Real {
         let velocity_changes = &self.velocity_changes;
         let densities = &self.densities;
+        let alphas = &self.alphas;
         let mut max_error = na::zero::<Real>();
 
         for fluid_id in 0..fluids.len() {
-            let it = par_iter_mut!(self.predicted_densities[fluid_id])
-                .enumerate()
-                .map(|(i, predicted_density)| {
-                    let fluid_i = &fluids[fluid_id];
-                    let mut delta = na::zero::<Real>();
+            let it =
+                par_iter_mut!(self.coefficients[fluid_id])
+                    .enumerate()
+                    .map(|(i, coefficient)| {
+                        let fluid_i = &fluids[fluid_id];
+                        let vi = fluid_i.velocities[i] + velocity_changes[fluid_id][i];
+                        let mut delta = na::zero::<Real>();
 
-                    for c in fluid_fluid_contacts[fluid_id]
-                        .particle_contacts(i)
-                        .read()
-                        .unwrap()
-                        .iter()
-                    {
-                        let fluid_j = &fluids[c.j_model];
-                        let vi = fluid_i.velocities[c.i] + velocity_changes[c.i_model][c.i];
-                        let vj = fluid_j.velocities[c.j] + velocity_changes[c.j_model][c.j];
+                        for c in fluid_fluid_contacts[fluid_id]
+                            .particle_contacts(i)
+                            .read()
+                            .unwrap()
+                            .iter()
+                        {
+                            let fluid_j = &fluids[c.j_model];
+                            let vj = fluid_j.velocities[c.j] + velocity_changes[c.j_model][c.j];
 
-                        delta += fluids[c.j_model].particle_mass(c.j) * (vi - vj).dot(&c.gradient);
-                    }
+                            delta +=
+                                fluids[c.j_model].particle_mass(c.j) * (vi - vj).dot(&c.gradient);
+                        }
 
-                    for c in fluid_boundary_contacts[fluid_id]
-                        .particle_contacts(i)
-                        .read()
-                        .unwrap()
-                        .iter()
-                    {
-                        let vi = fluid_i.velocities[c.i] + velocity_changes[c.i_model][c.i];
-                        let vj = boundaries[c.j_model].velocities[c.j];
+                        for c in fluid_boundary_contacts[fluid_id]
+                            .particle_contacts(i)
+                            .read()
+                            .unwrap()
+                            .iter()
+                        {
+                            let vj = boundaries[c.j_model].velocities[c.j];
 
-                        delta += boundaries[c.j_model].volumes[c.j]
-                            * fluid_i.density0
-                            * (vi - vj).dot(&c.gradient);
-                    }
+                            delta += boundaries[c.j_model].volumes[c.j]
+                                * fluid_i.density0
+                                * (vi - vj).dot(&c.gradient);
+                        }
 
-                    *predicted_density = densities[fluid_id][i] + delta * timestep.dt();
-                    assert!(!predicted_density.is_zero());
+                        let predicted_density = densities[fluid_id][i] + delta * timestep.dt();
+                        assert!(!predicted_density.is_zero());
 
-                    if *predicted_density < fluid_i.density0 {
-                        na::zero::<Real>()
-                    } else {
-                        *predicted_density / fluid_i.density0 - na::one::<Real>()
-                    }
-                });
+                        *coefficient = ((predicted_density - fluid_i.density0)
+                            * alphas[fluid_id][i])
+                            .max(na::zero::<Real>());
+                        if predicted_density < fluid_i.density0 {
+                            na::zero::<Real>()
+                        } else {
+                            predicted_density / fluid_i.density0 - na::one::<Real>()
+                        }
+                    });
             let err = par_reduce_sum!(na::zero::<Real>(), it);
 
             let nparts = fluids[fluid_id].num_particles();
@@ -287,16 +292,14 @@ where
         fluids: &[Fluid],
         boundaries: &[Boundary],
     ) {
-        let alphas = &self.alphas;
-        let predicted_densities = &self.predicted_densities;
+        let coefficients = &self.coefficients;
 
         for (fluid_id, _fluid1) in fluids.iter().enumerate() {
             par_iter_mut!(self.velocity_changes[fluid_id])
                 .enumerate()
                 .for_each(|(i, velocity_change)| {
                     let fluid1 = &fluids[fluid_id];
-                    let ki =
-                        (predicted_densities[fluid_id][i] - fluid1.density0) * alphas[fluid_id][i];
+                    let ki = coefficients[fluid_id][i];
 
                     for c in fluid_fluid_contacts[fluid_id]
                         .particle_contacts(i)
@@ -306,10 +309,7 @@ where
                     {
                         let fluid2 = &fluids[c.j_model];
 
-                        let kj = (predicted_densities[c.j_model][c.j] - fluid2.density0)
-                            * alphas[c.j_model][c.j];
-
-                        let kij = ki.max(na::zero::<Real>()) + kj.max(na::zero::<Real>());
+                        let kij = ki + coefficients[c.j_model][c.j];
 
                         // Compute velocity change.
                         if kij > na::zero::<Real>() {
@@ -354,60 +354,38 @@ where
         for fluid_id in 0..fluids.len() {
             let fluid_fluid_contacts = &fluid_fluid_contacts[fluid_id];
             let fluid_boundary_contacts = &fluid_boundary_contacts[fluid_id];
-            let divergences_i = &mut self.divergences[fluid_id];
+            let alphas = &self.alphas[fluid_id];
             let fluid_i = &fluids[fluid_id];
 
-            let it = par_iter_mut!(divergences_i)
-                .enumerate()
-                .map(|(i, divergence_i)| {
-                    *divergence_i = na::zero::<Real>();
+            let it =
+                par_iter_mut!(self.coefficients[fluid_id])
+                    .enumerate()
+                    .map(|(i, coefficient)| {
+                        let neighbors = fluid_fluid_contacts.particle_contacts(i).read().unwrap();
+                        let walls = fluid_boundary_contacts.particle_contacts(i).read().unwrap();
+                        if neighbors.len() + walls.len() < min_neighbors_for_divergence_solve {
+                            *coefficient = na::zero::<Real>();
+                            return na::zero::<Real>();
+                        }
 
-                    if fluid_fluid_contacts
-                        .particle_contacts(i)
-                        .read()
-                        .unwrap()
-                        .len()
-                        + fluid_boundary_contacts
-                            .particle_contacts(i)
-                            .read()
-                            .unwrap()
-                            .len()
-                        < min_neighbors_for_divergence_solve
-                    {
-                        return na::zero::<Real>();
-                    }
+                        let vi = fluid_i.velocities[i] + velocity_changes[fluid_id][i];
+                        let mut divergence = na::zero::<Real>();
+                        for c in neighbors.iter() {
+                            let fluid_j = &fluids[c.j_model];
+                            let vj = fluid_j.velocities[c.j] + velocity_changes[c.j_model][c.j];
+                            divergence += (vi - vj).dot(&c.gradient) * fluid_j.particle_mass(c.j);
+                        }
+                        for c in walls.iter() {
+                            let boundary = &boundaries[c.j_model];
+                            let dvel = vi - boundary.velocities[c.j];
+                            divergence +=
+                                dvel.dot(&c.gradient) * boundary.volumes[c.j] * fluid_i.density0;
+                        }
 
-                    for c in fluid_fluid_contacts
-                        .particle_contacts(i)
-                        .read()
-                        .unwrap()
-                        .iter()
-                    {
-                        let fluid_j = &fluids[c.j_model];
-                        let v_i = fluid_i.velocities[c.i] + velocity_changes[c.i_model][c.i];
-                        let v_j = fluid_j.velocities[c.j] + velocity_changes[c.j_model][c.j];
-                        let dvel = v_i - v_j;
-                        *divergence_i += dvel.dot(&c.gradient) * fluid_j.particle_mass(c.j);
-                    }
-
-                    for c in fluid_boundary_contacts
-                        .particle_contacts(i)
-                        .read()
-                        .unwrap()
-                        .iter()
-                    {
-                        let v_i = fluid_i.velocities[c.i] + velocity_changes[c.i_model][c.i];
-                        // FIXME: take the velocity of j too?
-
-                        let dvel = v_i;
-                        *divergence_i += dvel.dot(&c.gradient)
-                            * boundaries[c.j_model].volumes[c.j]
-                            * fluid_i.density0;
-                    }
-
-                    *divergence_i = divergence_i.max(na::zero::<Real>());
-                    *divergence_i / fluid_i.density0
-                });
+                        let positive = divergence.max(na::zero::<Real>());
+                        *coefficient = positive * alphas[i];
+                        positive / fluid_i.density0
+                    });
             let err = par_reduce_sum!(na::zero::<Real>(), it);
 
             let nparts = fluids[fluid_id].num_particles();
@@ -427,15 +405,14 @@ where
         fluids: &[Fluid],
         boundaries: &[Boundary],
     ) {
-        let alphas = &self.alphas;
-        let divergences = &self.divergences;
+        let coefficients = &self.coefficients;
 
         for (fluid_id, _fluid1) in fluids.iter().enumerate() {
             par_iter_mut!(self.velocity_changes[fluid_id])
                 .enumerate()
                 .for_each(|(i, velocity_change)| {
                     let fluid1 = &fluids[fluid_id];
-                    let ki = divergences[fluid_id][i] * alphas[fluid_id][i];
+                    let ki = coefficients[fluid_id][i];
 
                     for c in fluid_fluid_contacts[fluid_id]
                         .particle_contacts(i)
@@ -444,7 +421,7 @@ where
                         .iter()
                     {
                         let fluid2 = &fluids[c.j_model];
-                        let kj = divergences[c.j_model][c.j] * alphas[c.j_model][c.j];
+                        let kj = coefficients[c.j_model][c.j];
 
                         // Compute velocity change.
                         let coeff = -(ki + kj) * fluid2.particle_mass(c.j);
@@ -604,34 +581,25 @@ where
         // Resize every buffer.
         self.alphas.resize(fluids.len(), Vec::new());
         self.densities.resize(fluids.len(), Vec::new());
-        self.predicted_densities.resize(fluids.len(), Vec::new());
-        self.divergences.resize(fluids.len(), Vec::new());
+        self.coefficients.resize(fluids.len(), Vec::new());
         self.velocity_changes.resize(fluids.len(), Vec::new());
 
-        for (fluid, alphas, densities, predicted_densities, divergences, velocity_changes) in
-            itertools::multizip((
-                fluids.iter(),
-                self.alphas.iter_mut(),
-                self.densities.iter_mut(),
-                self.predicted_densities.iter_mut(),
-                self.divergences.iter_mut(),
-                self.velocity_changes.iter_mut(),
-            ))
-        {
+        for (fluid, alphas, densities, coefficients, velocity_changes) in itertools::multizip((
+            fluids.iter(),
+            self.alphas.iter_mut(),
+            self.densities.iter_mut(),
+            self.coefficients.iter_mut(),
+            self.velocity_changes.iter_mut(),
+        )) {
             alphas.resize(fluid.num_particles(), na::zero::<Real>());
             densities.resize(fluid.num_particles(), na::zero::<Real>());
-            predicted_densities.resize(fluid.num_particles(), na::zero::<Real>());
-            divergences.resize(fluid.num_particles(), na::zero::<Real>());
+            coefficients.resize(fluid.num_particles(), na::zero::<Real>());
             velocity_changes.resize(fluid.num_particles(), Vector::zeros());
 
             if fluid.num_deleted_particles() != 0 {
                 crate::helper::filter_from_mask(fluid.deleted_particles_mask(), alphas);
                 crate::helper::filter_from_mask(fluid.deleted_particles_mask(), densities);
-                crate::helper::filter_from_mask(
-                    fluid.deleted_particles_mask(),
-                    predicted_densities,
-                );
-                crate::helper::filter_from_mask(fluid.deleted_particles_mask(), divergences);
+                crate::helper::filter_from_mask(fluid.deleted_particles_mask(), coefficients);
                 crate::helper::filter_from_mask(fluid.deleted_particles_mask(), velocity_changes);
             }
         }

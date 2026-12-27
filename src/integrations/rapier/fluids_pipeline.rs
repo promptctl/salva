@@ -324,8 +324,16 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                                     continue;
                                 }
 
-                                let particle_pos = fluid.positions[*particle_id]
-                                    + fluid.velocities[*particle_id] * timestep.dt();
+                                // Project in the moving collider's frame. Predicting absolute
+                                // motion against today's pose makes a translating pool collide
+                                // with its own floor.
+                                let pos = fluid.positions[*particle_id];
+                                let velocity = fluid.velocities[*particle_id];
+                                let frame_velocity = body.map_or(RapierVector::ZERO, |b| {
+                                    b.velocity_at_point(salva_to_rapier_vector(pos))
+                                });
+                                let relative = velocity - rapier_to_salva_vector(frame_velocity);
+                                let particle_pos = pos + relative * timestep.dt();
                                 let rapier_particle_pos = salva_to_rapier_vector(particle_pos);
 
                                 if aabb.contains_local_point(rapier_particle_pos) {
@@ -341,11 +349,15 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                                         Unit::try_new_and_get(dpt, math::Real::default_epsilon())
                                     {
                                         if proj.is_inside {
-                                            fluid.positions[*particle_id] -=
-                                                *normal * (depth + margin);
-
-                                            let vel_err =
-                                                normal.dot(&fluid.velocities[*particle_id]);
+                                            let vel_err = normal.dot(&relative);
+                                            // Removing the closing speed already undoes that
+                                            // part of the predicted penetration.
+                                            let correction =
+                                                depth + margin - vel_err * timestep.dt();
+                                            if correction > na::zero::<math::Real>() {
+                                                fluid.positions[*particle_id] -=
+                                                    *normal * correction;
+                                            }
 
                                             if vel_err > na::zero::<math::Real>() {
                                                 fluid.velocities[*particle_id] -= *normal * vel_err;
@@ -489,5 +501,60 @@ mod tests {
             samples.velocities[0],
             rapier_to_salva_vector(bodies[body].velocity_at_point(RapierVector::new(4.75, -3.0)))
         );
+    }
+
+    #[test]
+    fn uniform_motion_adds_no_pressure_or_penetration_correction() {
+        for dynamic in [false, true] {
+            let mut pipeline = FluidsPipeline::new(0.025, 2.0);
+            let mut bodies = RigidBodySet::new();
+            let mut colliders = ColliderSet::new();
+            let body = bodies.insert(
+                RigidBodyBuilder::kinematic_velocity_based().linvel(RapierVector::new(0.0, -4.0)),
+            );
+            let wall = colliders.insert_with_parent(
+                ColliderBuilder::cuboid(0.5, 0.05).translation(RapierVector::new(0.0, -0.05)),
+                body,
+                &mut bodies,
+            );
+            let boundary = pipeline
+                .liquid_world
+                .add_boundary(Boundary::new(vec![], Default::default()));
+            let sampling = if dynamic {
+                ColliderSampling::DynamicContactSampling
+            } else {
+                ColliderSampling::StaticSampling(
+                    (-6..=6)
+                        .map(|x| math::Vector::new(x as math::Real * 0.05, 0.05))
+                        .collect(),
+                )
+            };
+            let _ = pipeline
+                .coupling
+                .register_coupling(boundary, wall, sampling);
+            let dt = 1.0 / 120.0;
+            pipeline.step(&RapierVector::ZERO, dt, &colliders, &mut bodies);
+            let positions = if dynamic {
+                vec![math::Vector::new(0.0, 0.031)]
+            } else {
+                (0..33)
+                    .map(|i| {
+                        math::Vector::new(
+                            (i % 11 - 5) as math::Real * 0.05,
+                            (i / 11 + 1) as math::Real * 0.05,
+                        )
+                    })
+                    .collect()
+            };
+            let mut fluid = Fluid::new(positions, 0.025, 1000.0, Default::default());
+            let v = math::Vector::new(0.0, -4.0);
+            fluid.velocities.fill(v);
+            let handle = pipeline.liquid_world.add_fluid(fluid);
+            pipeline.step(&RapierVector::ZERO, dt, &colliders, &mut bodies);
+            assert!(pipeline.liquid_world.fluids()[handle]
+                .velocities
+                .iter()
+                .all(|vel| *vel == v));
+        }
     }
 }
