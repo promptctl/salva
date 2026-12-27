@@ -277,9 +277,9 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                 ColliderSampling::StaticSampling(points) => {
                     for pt in points {
                         let rapier_pt = salva_to_rapier_vector(*pt);
-                        let world_pt = rapier_to_salva_vector(collider.position() * rapier_pt);
-                        boundary.positions.push(world_pt);
-                        let velocity = body.map(|b| b.velocity_at_point(rapier_pt));
+                        let world_pt = collider.position() * rapier_pt;
+                        boundary.positions.push(rapier_to_salva_vector(world_pt));
+                        let velocity = body.map(|b| b.velocity_at_point(world_pt));
 
                         boundary.velocities.push(rapier_to_salva_vector(
                             velocity.unwrap_or(RapierVector::ZERO),
@@ -450,5 +450,39 @@ mod tests {
         pipeline.step(&RapierVector::ZERO, 0.01, &colliders, &mut bodies);
         assert_eq!(pipeline.liquid_world.boundaries().len(), 0);
         assert!(pipeline.coupling.entries.is_empty());
+    }
+
+    #[test]
+    fn static_velocity_uses_the_world_point_on_the_rotating_parent() {
+        let mut pipeline = FluidsPipeline::new(0.05, 2.0);
+        let mut bodies = RigidBodySet::new();
+        let mut colliders = ColliderSet::new();
+        let body = bodies.insert(
+            RigidBodyBuilder::kinematic_velocity_based()
+                .translation(RapierVector::new(4.0, -3.0))
+                .angvel(2.0),
+        );
+        let wall = colliders.insert_with_parent(
+            ColliderBuilder::ball(0.5)
+                .density(0.0)
+                .translation(RapierVector::new(0.25, 0.0)),
+            body,
+            &mut bodies,
+        );
+        let boundary = pipeline
+            .liquid_world
+            .add_boundary(Boundary::new(vec![], Default::default()));
+        let _ = pipeline.coupling.register_coupling(
+            boundary,
+            wall,
+            ColliderSampling::StaticSampling(vec![math::Vector::new(0.5, 0.0)]),
+        );
+        pipeline.step(&RapierVector::ZERO, 0.01, &colliders, &mut bodies);
+        let samples = &pipeline.liquid_world.boundaries()[boundary];
+        assert_eq!(samples.positions[0], math::Vector::new(4.75, -3.0));
+        assert_eq!(
+            samples.velocities[0],
+            rapier_to_salva_vector(bodies[body].velocity_at_point(RapierVector::new(4.75, -3.0)))
+        );
     }
 }

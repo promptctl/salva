@@ -42,6 +42,7 @@ path = "../../src/lib.rs"
 required-features = [ "dim2", "f32" ]
 
 [dependencies]
+web-time = "1"
 approx = "0.5"
 num-traits = "0.2"
 fnv = "1.0"

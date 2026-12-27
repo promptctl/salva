@@ -1,11 +1,12 @@
 use std::fmt::{Display, Error, Formatter};
+use web_time::Instant;
 
 /// A timer.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Timer {
     enabled: bool,
     time: f64,
-    start: Option<f64>,
+    start: Option<Instant>,
 }
 
 impl Timer {
@@ -26,35 +27,36 @@ impl Timer {
     /// Disables this timer.
     pub fn disable(&mut self) {
         self.enabled = false;
+        self.start = None;
     }
 
     /// Resets the timer to 0.
     pub fn reset(&mut self) {
-        self.time = 0.0
+        self.time = 0.0;
+        self.start = None;
     }
 
     /// Start the timer.
     pub fn start(&mut self) {
         if self.enabled {
             self.time = 0.0;
-            //self.start = Some(instant::now());
+            self.start = Some(Instant::now());
         }
     }
 
     /// Pause the timer.
     pub fn pause(&mut self) {
         if self.enabled {
-            if self.start.is_some() {
-                //self.time += instant::now() - start;
+            if let Some(start) = self.start.take() {
+                self.time += start.elapsed().as_secs_f64();
             }
-            self.start = None;
         }
     }
 
     /// Resume the timer.
     pub fn resume(&mut self) {
         if self.enabled {
-            //self.start = Some(instant::now());
+            self.start = Some(Instant::now());
         }
     }
 
