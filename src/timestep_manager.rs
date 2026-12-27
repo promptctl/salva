@@ -48,6 +48,9 @@ impl TimestepManager {
 
     /// Resets the remaining time of the timestep manager.
     pub fn reset(&mut self, total_step_size: Real) {
+        // Boundary prediction, XSPH and divergence all run before advance().
+        // They need this interval even on the first step or after a dt change.
+        self.set_interval(total_step_size);
         self.total_step_size = total_step_size;
         self.remaining_time = total_step_size;
     }
@@ -76,13 +79,17 @@ impl TimestepManager {
     #[inline]
     pub fn advance(&mut self, fluids: &[Fluid]) {
         let substep = self.compute_substep(fluids);
+        self.set_interval(substep);
+        self.remaining_time -= self.dt;
+    }
+
+    fn set_interval(&mut self, substep: Real) {
         self.dt = substep;
         self.inv_dt = if substep.is_zero() {
             na::zero::<Real>()
         } else {
             na::one::<Real>() / substep
         };
-        self.remaining_time -= self.dt;
     }
 
     fn compute_substep(&self, _fluids: &[Fluid]) -> Real {
