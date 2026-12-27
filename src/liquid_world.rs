@@ -121,6 +121,7 @@ impl LiquidWorld {
                 &self.hgrid,
                 self.fluids.as_mut_slice(),
                 &mut self.boundaries,
+                self.boundary_force_coefficient,
             );
             self.counters.cd.boundary_update_time.pause();
 

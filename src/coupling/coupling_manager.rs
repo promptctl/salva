@@ -21,6 +21,7 @@ pub trait CouplingManager {
         hgrid: &HGrid<HGridEntry>,
         fluids: &mut [Fluid],
         boundaries: &mut BoundarySet,
+        force_coefficient: Real,
     );
 
     /// Transmit forces from salva's boundary objects to the coupled bodies.
@@ -41,6 +42,7 @@ impl CouplingManager for () {
         _: &HGrid<HGridEntry>,
         _: &mut [Fluid],
         _: &mut BoundarySet,
+        _: Real,
     ) {
     }
 
