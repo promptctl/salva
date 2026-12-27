@@ -10,6 +10,9 @@ use super::interaction_groups::InteractionGroups;
 /// A boundary object is composed of static particles, or of particles coupled with non-fluid bodies.
 #[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct Boundary {
+    #[cfg(feature = "rapier")]
+    #[cfg_attr(feature = "snapshot", serde(skip))]
+    pub(crate) response: Option<std::sync::Arc<crate::integrations::rapier::Response>>,
     /// The world-space position of the boundary particles.
     pub positions: Vec<Vector<Real>>,
     /// The artificial velocities of each boundary particle.
@@ -43,6 +46,8 @@ impl Boundary {
             velocities,
             volumes,
             forces: None,
+            #[cfg(feature = "rapier")]
+            response: None,
             interaction_groups,
         }
     }
@@ -57,6 +62,32 @@ impl Boundary {
         self.positions
             .iter_mut()
             .for_each(|p| *p = pose.translation.vector + pose.rotation * *p);
+    }
+
+    pub(crate) fn velocity_at(&self, i: usize, _position: Vector<Real>) -> Vector<Real> {
+        #[cfg(feature = "rapier")]
+        if let Some(response) = &self.response {
+            return response.velocity_at(_position);
+        }
+        self.velocities[i]
+    }
+
+    // Exchange momentum at the particle so tangential forces also have
+    // the same line of action on both sides.
+    pub(crate) fn exchange(
+        &self,
+        i: usize,
+        _position: Vector<Real>,
+        delta: Vector<Real>,
+        mass: Real,
+        inv_dt: Real,
+    ) -> Vector<Real> {
+        #[cfg(feature = "rapier")]
+        if let Some(response) = &self.response {
+            return response.exchange(_position, delta, mass);
+        }
+        self.apply_force(i, delta * (-mass * inv_dt));
+        delta
     }
 
     /// Apply a force `f` to the `i`-th particle of this boundary object.

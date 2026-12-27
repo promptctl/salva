@@ -43,6 +43,7 @@ impl NonPressureForce for XSPHViscosity {
         let fluid_viscosity_coefficient = self.fluid_viscosity_coefficient;
         let velocities = &fluid.velocities;
         let volumes = &fluid.volumes;
+        let positions = &fluid.positions;
         let density0 = fluid.density0;
 
         par_iter_mut!(fluid.accelerations)
@@ -77,16 +78,20 @@ impl NonPressureForce for XSPHViscosity {
                         .unwrap()
                         .iter()
                     {
-                        let delta = (boundaries[c.j_model].velocities[c.j] - vi)
+                        let delta = (boundaries[c.j_model].velocity_at(c.j, positions[i]) - vi)
                             * (boundary_viscosity_coefficient
                                 * c.weight
                                 * boundaries[c.j_model].volumes[c.j]
                                 * density0
                                 / densities[c.i]);
-                        added_boundary_vel += delta;
-
                         let mi = volumes[c.i] * density0;
-                        boundaries[c.j_model].apply_force(c.j, delta * (-mi * timestep.inv_dt()));
+                        added_boundary_vel += boundaries[c.j_model].exchange(
+                            c.j,
+                            positions[i],
+                            delta,
+                            mi,
+                            timestep.inv_dt(),
+                        );
                     }
                 }
 

@@ -6,6 +6,7 @@ pub use fluids_pipeline::{
 };
 
 mod fluids_pipeline;
+pub(crate) use fluids_pipeline::Response;
 
 #[cfg(feature = "rapier-testbed")]
 mod testbed_plugin;

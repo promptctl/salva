@@ -28,7 +28,7 @@ pub trait CouplingManager {
     fn transmit_forces(
         &mut self,
         timestep: &TimestepManager,
-        boundaries: &BoundarySet,
+        boundaries: &mut BoundarySet,
         force_coefficient: Real,
     );
 }
@@ -46,5 +46,5 @@ impl CouplingManager for () {
     ) {
     }
 
-    fn transmit_forces(&mut self, _: &TimestepManager, _: &BoundarySet, _: Real) {}
+    fn transmit_forces(&mut self, _: &TimestepManager, _: &mut BoundarySet, _: Real) {}
 }

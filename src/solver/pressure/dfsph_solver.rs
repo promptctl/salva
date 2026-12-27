@@ -200,7 +200,7 @@ where
                             .unwrap()
                             .iter()
                         {
-                            let vj = boundaries[c.j_model].velocities[c.j];
+                            let vj = boundaries[c.j_model].velocity_at(c.j, fluid_i.positions[i]);
 
                             delta += boundaries[c.j_model].volumes[c.j]
                                 * fluid_i.density0
@@ -328,12 +328,13 @@ where
                             let coeff = ki * boundaries[c.j_model].volumes[c.j] * fluid1.density0;
                             let delta = c.gradient * (coeff * timestep.inv_dt());
 
-                            *velocity_change -= delta;
-
-                            // Apply the force to the boundary too.
-                            let particle_mass = fluid1.particle_mass(c.i);
-                            boundaries[c.j_model]
-                                .apply_force(c.j, delta * (timestep.inv_dt() * particle_mass));
+                            *velocity_change += boundaries[c.j_model].exchange(
+                                c.j,
+                                fluid1.positions[i],
+                                -delta,
+                                fluid1.particle_mass(i),
+                                timestep.inv_dt(),
+                            );
                         }
                     }
                 })
@@ -377,7 +378,7 @@ where
                         }
                         for c in walls.iter() {
                             let boundary = &boundaries[c.j_model];
-                            let dvel = vi - boundary.velocities[c.j];
+                            let dvel = vi - boundary.velocity_at(c.j, fluid_i.positions[i]);
                             divergence +=
                                 dvel.dot(&c.gradient) * boundary.volumes[c.j] * fluid_i.density0;
                         }
@@ -439,11 +440,13 @@ where
                         // Compute velocity change.
                         let coeff = -ki * boundaries[c.j_model].volumes[c.j] * fluid1.density0;
                         let delta = c.gradient * coeff;
-                        *velocity_change += delta;
-
-                        // Apply the force to the boundary too.
-                        let particle_mass = fluid1.particle_mass(c.i);
-                        boundary2.apply_force(c.j, delta * (-timestep.inv_dt() * particle_mass));
+                        *velocity_change += boundary2.exchange(
+                            c.j,
+                            fluid1.positions[i],
+                            delta,
+                            fluid1.particle_mass(i),
+                            timestep.inv_dt(),
+                        );
                     }
                 })
         }

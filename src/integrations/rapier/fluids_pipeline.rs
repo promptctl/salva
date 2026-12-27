@@ -7,12 +7,14 @@ use crate::{math, LiquidWorld};
 use approx::AbsDiffEq;
 use indexmap::IndexMap;
 use na::Unit;
-use rapier::dynamics::{RigidBody, RigidBodySet, RigidBodyVelocity};
+use rapier::dynamics::{
+    RigidBody, RigidBodyHandle, RigidBodyMassProps, RigidBodySet, RigidBodyVelocity,
+};
 use rapier::geometry::{ColliderHandle, ColliderSet};
 use rapier::math::Vector as RapierVector;
 use rapier::parry::bounding_volume::BoundingVolume;
 use rapier::parry::shape::FeatureId;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 #[cfg(feature = "dim2")]
 fn salva_to_rapier_vector(v: math::Vector<math::Real>) -> RapierVector {
@@ -224,6 +226,7 @@ impl ColliderCouplingSet {
         bodies: &'a mut RigidBodySet,
     ) -> ColliderCouplingManager<'a> {
         ColliderCouplingManager {
+            responses: IndexMap::new(),
             coupling: self,
             colliders,
             bodies,
@@ -234,33 +237,68 @@ impl ColliderCouplingSet {
 /// A manager for coupling colliders from rapier2d/rapier3D with the boundary
 /// objects from salva.
 pub struct ColliderCouplingManager<'a> {
+    responses: IndexMap<RigidBodyHandle, Arc<Response>>,
     coupling: &'a mut ColliderCouplingSet,
     colliders: &'a ColliderSet,
     bodies: &'a mut RigidBodySet,
 }
 
-// Cancel only the relative closing speed. Evaluate Rapier's response to a
-// unit impulse to include rotation and locked axes with the same convention
-// as the live impulse. Both act at the particle, before tangential advection.
-fn resolve_penetration(
-    body: Option<&mut RigidBody>,
-    pos: RapierVector,
-    normal: RapierVector,
-    closing_speed: math::Real,
-    mass: math::Real,
-    force_coefficient: math::Real,
-) -> math::Real {
-    let Some(body) = body.filter(|b| b.is_dynamic()) else {
-        return closing_speed;
-    };
-    let mut response = RigidBodyVelocity::zero();
-    response.apply_impulse_at_point(body.mass_properties(), normal, pos);
-    let inverse_mass = response
-        .velocity_at_point(pos, body.center_of_mass())
-        .dot(normal);
-    let delta = closing_speed / (1.0 + mass * force_coefficient * inverse_mass);
-    body.apply_impulse_at_point(normal * (delta * mass * force_coefficient), pos, true);
-    delta
+// One trial velocity per dynamic body, shared by all of its boundaries.
+// DFSPH iterations must see the reaction from the preceding iteration.
+// The completed velocity is committed once, before any other force models.
+pub(crate) struct Response {
+    mass: RigidBodyMassProps,
+    velocity: RwLock<RigidBodyVelocity<math::Real>>,
+    coefficient: math::Real,
+}
+
+impl Response {
+    fn new(body: &RigidBody, coefficient: math::Real) -> Self {
+        Self {
+            mass: body.mass_properties().clone(),
+            velocity: RwLock::new(*body.vels()),
+            coefficient,
+        }
+    }
+
+    pub(crate) fn velocity_at(&self, pos: math::Vector<math::Real>) -> math::Vector<math::Real> {
+        rapier_to_salva_vector(
+            self.velocity
+                .read()
+                .unwrap()
+                .velocity_at_point(salva_to_rapier_vector(pos), self.mass.world_com),
+        )
+    }
+
+    // Split the requested relative velocity change using the two effective
+    // masses along its direction. Rapier supplies the response of the contact
+    // point, including rotational inertia and locked axes.
+    pub(crate) fn exchange(
+        &self,
+        pos: math::Vector<math::Real>,
+        delta: math::Vector<math::Real>,
+        mass: math::Real,
+    ) -> math::Vector<math::Real> {
+        let length2 = delta.norm_squared();
+        if length2 == 0.0 {
+            return delta;
+        }
+        let point = salva_to_rapier_vector(pos);
+        let direction = salva_to_rapier_vector(delta);
+        let mut response = RigidBodyVelocity::zero();
+        response.apply_impulse_at_point(&self.mass, direction, point);
+        let inverse_mass = response
+            .velocity_at_point(point, self.mass.world_com)
+            .dot(direction)
+            / length2;
+        let scale = 1.0 / (1.0 + mass * self.coefficient * inverse_mass);
+        self.velocity.write().unwrap().apply_impulse_at_point(
+            &self.mass,
+            direction * (-mass * self.coefficient * scale),
+            point,
+        );
+        delta * scale
+    }
 }
 
 impl<'a> CouplingManager for ColliderCouplingManager<'a> {
@@ -274,7 +312,8 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
         boundaries: &mut BoundarySet,
         force_coefficient: math::Real,
     ) {
-        let bodies = &mut self.bodies;
+        let bodies = &self.bodies;
+        let responses = &mut self.responses;
         let colliders = self.colliders;
         self.coupling.entries.retain(|handle, coupling| {
             // The grid includes every boundary, even if its collider was removed
@@ -287,8 +326,17 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                 return false;
             };
             // Update the boundary's ability to receive forces.
-            let mut body = collider.parent().and_then(|p| bodies.get_mut(p));
-            if body.as_ref().is_some_and(|b| b.is_dynamic()) {
+            let body = collider.parent().and_then(|p| bodies.get(p));
+            boundary.response = collider.parent().and_then(|parent| {
+                let body = bodies.get(parent).filter(|b| b.is_dynamic())?;
+                Some(
+                    responses
+                        .entry(parent)
+                        .or_insert_with(|| Arc::new(Response::new(body, force_coefficient)))
+                        .clone(),
+                )
+            });
+            if boundary.response.is_some() {
                 let _ = boundary
                     .forces
                     .get_or_insert_with(|| RwLock::new(Vec::new()));
@@ -343,72 +391,58 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                                     continue;
                                 }
 
-                                // Project in the moving collider's frame. Predicting absolute
-                                // motion against today's pose makes a translating pool collide
-                                // with its own floor.
+                                // Select the nearest face at the current position. The
+                                // predicted endpoint can already be nearer the far face,
+                                // sending a particle through a thin wall.
                                 let pos = fluid.positions[*particle_id];
-                                let velocity = fluid.velocities[*particle_id];
-                                let frame_velocity =
-                                    body.as_ref().map_or(RapierVector::ZERO, |b| {
-                                        b.velocity_at_point(salva_to_rapier_vector(pos))
-                                    });
-                                let relative = velocity - rapier_to_salva_vector(frame_velocity);
-                                let particle_pos = pos + relative * timestep.dt();
-                                let rapier_particle_pos = salva_to_rapier_vector(particle_pos);
-
-                                if aabb.contains_local_point(rapier_particle_pos) {
-                                    let (mut proj, mut feature) =
-                                        collider.shape().project_point_and_get_feature(
-                                            &collider_pos,
-                                            rapier_particle_pos,
-                                        );
-
-                                    let dpt = particle_pos - rapier_to_salva_vector(proj.point);
-
-                                    if let Some((normal, depth)) =
-                                        Unit::try_new_and_get(dpt, math::Real::default_epsilon())
-                                    {
-                                        if proj.is_inside {
-                                            let vel_err = normal.dot(&relative);
-                                            // Removing the closing speed already undoes that
-                                            // part of the predicted penetration.
-                                            let correction =
-                                                depth + margin - vel_err * timestep.dt();
-                                            if correction > na::zero::<math::Real>() {
-                                                fluid.positions[*particle_id] -=
-                                                    *normal * correction;
-                                            }
-
-                                            if vel_err > na::zero::<math::Real>() {
-                                                let delta = resolve_penetration(
-                                                    body.as_deref_mut(),
-                                                    salva_to_rapier_vector(pos),
-                                                    salva_to_rapier_vector(*normal),
-                                                    vel_err,
-                                                    fluid.particle_mass(*particle_id),
-                                                    force_coefficient,
-                                                );
-                                                fluid.velocities[*particle_id] -= *normal * delta;
-                                            }
-                                            // The velocity correction acts now. Sample pressure
-                                            // at the corresponding current surface point too,
-                                            // so tangential travel cannot create compression.
-                                            (proj, feature) =
-                                                collider.shape().project_point_and_get_feature(
-                                                    &collider_pos,
-                                                    salva_to_rapier_vector(
-                                                        fluid.positions[*particle_id],
-                                                    ),
-                                                );
-                                        } else if depth > h + prediction {
-                                            continue;
-                                        }
-                                    }
-
-                                    boundary.positions.push(rapier_to_salva_vector(proj.point));
-                                    boundary.volumes.push(na::zero::<math::Real>());
-                                    coupling.features.push(feature);
+                                let point = salva_to_rapier_vector(pos);
+                                if !aabb.contains_local_point(point) {
+                                    continue;
                                 }
+                                let (proj, feature) = collider
+                                    .shape()
+                                    .project_point_and_get_feature(&collider_pos, point);
+                                let sample = rapier_to_salva_vector(proj.point);
+                                if let Some((normal, distance)) = Unit::try_new_and_get(
+                                    pos - sample,
+                                    math::Real::default_epsilon(),
+                                ) {
+                                    if !proj.is_inside && distance > h + prediction {
+                                        continue;
+                                    }
+                                    let wall = match &boundary.response {
+                                        Some(r) => r.velocity_at(pos),
+                                        None => rapier_to_salva_vector(
+                                            body.map_or(RapierVector::ZERO, |b| {
+                                                b.velocity_at_point(point)
+                                            }),
+                                        ),
+                                    };
+                                    let relative = fluid.velocities[*particle_id] - wall;
+                                    let inward = if proj.is_inside { *normal } else { -*normal };
+                                    let closing = inward.dot(&relative);
+                                    if proj.is_inside {
+                                        fluid.positions[*particle_id] -=
+                                            inward * (distance + margin);
+                                    }
+                                    if closing > 0.0
+                                        && (proj.is_inside || closing * timestep.dt() >= distance)
+                                    {
+                                        let delta = -inward * closing;
+                                        let change =
+                                            boundary.response.as_ref().map_or(delta, |r| {
+                                                r.exchange(
+                                                    pos,
+                                                    delta,
+                                                    fluid.particle_mass(*particle_id),
+                                                )
+                                            });
+                                        fluid.velocities[*particle_id] += change;
+                                    }
+                                }
+                                boundary.positions.push(sample);
+                                boundary.volumes.push(na::zero::<math::Real>());
+                                coupling.features.push(feature);
                             }
                             HGridEntry::BoundaryParticle(..) => {
                                 // Not yet implemented.
@@ -430,6 +464,9 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
             boundary
                 .velocities
                 .extend(boundary.positions.iter().map(|pos| {
+                    if let Some(r) = &boundary.response {
+                        return r.velocity_at(*pos);
+                    }
                     let v = body.map_or(RapierVector::ZERO, |b| {
                         b.velocity_at_point(salva_to_rapier_vector(*pos))
                     });
@@ -441,14 +478,21 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
     fn transmit_forces(
         &mut self,
         timestep: &TimestepManager,
-        boundaries: &BoundarySet,
+        boundaries: &mut BoundarySet,
         force_coefficient: math::Real,
     ) {
+        for (parent, response) in self.responses.drain(..) {
+            let velocity = *response.velocity.read().unwrap();
+            if self.bodies[parent].vels() != &velocity {
+                self.bodies[parent].set_vels(velocity, true);
+            }
+        }
         for (collider, coupling) in &self.coupling.entries {
             if let (Some(collider), Some(boundary)) = (
                 self.colliders.get(*collider),
-                boundaries.get(coupling.boundary),
+                boundaries.get_mut(coupling.boundary),
             ) {
+                boundary.response = None;
                 if boundary.positions.is_empty() {
                     continue;
                 }
@@ -460,6 +504,9 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                             for (pos, force) in
                                 boundary.positions.iter().zip(forces.iter().cloned())
                             {
+                                if force == math::Vector::zeros() {
+                                    continue;
+                                }
                                 body.apply_impulse_at_point(
                                     salva_to_rapier_vector(
                                         force * timestep.dt() * force_coefficient,
@@ -608,7 +655,14 @@ mod tests {
 
     #[test]
     fn first_step_conserves_momentum_without_accelerating_a_light_wall_past_the_particle() {
-        for (density, x) in [(1.0, 0.0), (1000.0, 0.0), (1.0, 0.23)] {
+        for (density, x, y, viscous) in [
+            (1.0, 0.0, 0.031, false),
+            (1000.0, 0.0, 0.031, false),
+            (1.0, 0.23, 0.031, false),
+            (1.0, 0.23, 0.031, true),
+            (1.0, 0.0, 0.026, false),
+            (1.0, 0.0, 0.04, false),
+        ] {
             let mut pipeline = FluidsPipeline::new(0.025, 2.0);
             let mut bodies = RigidBodySet::new();
             let mut colliders = ColliderSet::new();
@@ -629,12 +683,17 @@ mod tests {
                 ColliderSampling::DynamicContactSampling,
             );
             let mut fluid = Fluid::new(
-                vec![math::Vector::new(x, 0.031)],
+                vec![math::Vector::new(x, y)],
                 0.025,
                 1000.0,
                 Default::default(),
             );
             fluid.velocities[0] = math::Vector::new(4.0, -4.0);
+            if viscous {
+                fluid
+                    .nonpressure_forces
+                    .push(Box::new(crate::solver::XSPHViscosity::new(0.5, 1.0)));
+            }
             let mass = fluid.particle_mass(0);
             let handle = pipeline.liquid_world.add_fluid(fluid);
             pipeline.step(&RapierVector::ZERO, 1.0 / 120.0, &colliders, &mut bodies);
@@ -644,10 +703,41 @@ mod tests {
             assert!((received + impulse).abs() < 0.00001);
             let wall = &bodies[body];
             let v = pipeline.liquid_world.fluids()[handle].velocities[0];
-            assert!((v.y - wall.velocity_at_point(RapierVector::new(x, 0.031)).y).abs() < 0.00001);
+            if y == 0.031 && !viscous {
+                assert!((v.y - wall.velocity_at_point(RapierVector::new(x, y)).y).abs() < 0.00001);
+            }
+            let tangent = (v.x - 4.0) * mass;
+            assert!((tangent + wall.linvel().x * wall.mass()).abs() < 0.00001);
             let spin = wall.angvel() * wall.mass_properties().effective_angular_inertia();
-            assert!((x * received + spin).abs() < 0.00001);
+            assert!((x * received - (y + 0.05) * tangent + spin).abs() < 0.00001);
             assert!(wall.kinetic_energy() + mass * v.norm_squared() / 2.0 <= mass * 16.0);
         }
+    }
+
+    #[test]
+    fn a_particle_inside_a_thin_wall_returns_to_the_near_face() {
+        let mut pipeline = FluidsPipeline::new(0.011, 2.0);
+        let mut bodies = RigidBodySet::new();
+        let mut colliders = ColliderSet::new();
+        let wall = colliders
+            .insert(ColliderBuilder::cuboid(0.5, 0.05).translation(RapierVector::new(0.0, -0.05)));
+        let boundary = pipeline
+            .liquid_world
+            .add_boundary(Boundary::new(vec![], Default::default()));
+        let _ = pipeline.coupling.register_coupling(
+            boundary,
+            wall,
+            ColliderSampling::DynamicContactSampling,
+        );
+        let mut fluid = Fluid::new(
+            vec![math::Vector::new(0.0, -0.0256)],
+            0.011,
+            1000.0,
+            Default::default(),
+        );
+        fluid.velocities[0].y = -6.322;
+        let handle = pipeline.liquid_world.add_fluid(fluid);
+        pipeline.step(&RapierVector::ZERO, 1.0 / 240.0, &colliders, &mut bodies);
+        assert!(pipeline.liquid_world.fluids()[handle].positions[0].y >= 0.0);
     }
 }

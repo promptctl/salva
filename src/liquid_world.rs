@@ -168,7 +168,7 @@ impl LiquidWorld {
 
             coupling.transmit_forces(
                 &self.timestep_manager,
-                &self.boundaries,
+                &mut self.boundaries,
                 self.boundary_force_coefficient,
             );
             self.counters.stages.solver_time.pause();
