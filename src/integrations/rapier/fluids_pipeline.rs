@@ -245,129 +245,132 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
         boundaries: &mut BoundarySet,
     ) {
         let bodies = &self.bodies;
-        for (collider, coupling) in &mut self.coupling.entries {
-            if let (Some(collider), Some(boundary)) = (
-                self.colliders.get(*collider),
-                boundaries.get_mut(coupling.boundary),
-            ) {
-                // Update the boundary's ability to receive forces.
-                let body = collider.parent().and_then(|p| bodies.get(p));
-                if let Some(body) = body {
-                    if !body.is_dynamic() {
-                        boundary.forces = None;
-                    } else {
-                        boundary.forces = Some(RwLock::new(Vec::new()));
-                        boundary.clear_forces(true);
-                    }
+        let colliders = self.colliders;
+        self.coupling.entries.retain(|handle, coupling| {
+            // The grid includes every boundary, even if its collider was removed
+            // as a side effect of removing the parent body.
+            let Some(collider) = colliders.get(*handle) else {
+                let _ = boundaries.remove(coupling.boundary);
+                return false;
+            };
+            let Some(boundary) = boundaries.get_mut(coupling.boundary) else {
+                return false;
+            };
+            // Update the boundary's ability to receive forces.
+            let body = collider.parent().and_then(|p| bodies.get(p));
+            if let Some(body) = body {
+                if !body.is_dynamic() {
+                    boundary.forces = None;
+                } else {
+                    boundary.forces = Some(RwLock::new(Vec::new()));
+                    boundary.clear_forces(true);
                 }
+            }
 
-                // Update positions and velocities.
-                boundary.positions.clear();
-                boundary.velocities.clear();
-                boundary.volumes.clear();
-                coupling.features.clear();
+            // Update positions and velocities.
+            boundary.positions.clear();
+            boundary.velocities.clear();
+            boundary.volumes.clear();
+            coupling.features.clear();
 
-                match &coupling.sampling_method {
-                    ColliderSampling::StaticSampling(points) => {
-                        for pt in points {
-                            let rapier_pt = salva_to_rapier_vector(*pt);
-                            let world_pt = rapier_to_salva_vector(collider.position() * rapier_pt);
-                            boundary.positions.push(world_pt);
-                            let velocity = body.map(|b| b.velocity_at_point(rapier_pt));
+            match &coupling.sampling_method {
+                ColliderSampling::StaticSampling(points) => {
+                    for pt in points {
+                        let rapier_pt = salva_to_rapier_vector(*pt);
+                        let world_pt = rapier_to_salva_vector(collider.position() * rapier_pt);
+                        boundary.positions.push(world_pt);
+                        let velocity = body.map(|b| b.velocity_at_point(rapier_pt));
 
-                            boundary.velocities.push(rapier_to_salva_vector(
-                                velocity.unwrap_or(RapierVector::ZERO),
-                            ));
-                        }
-
-                        boundary
-                            .volumes
-                            .resize(points.len(), na::zero::<math::Real>());
+                        boundary.velocities.push(rapier_to_salva_vector(
+                            velocity.unwrap_or(RapierVector::ZERO),
+                        ));
                     }
-                    ColliderSampling::DynamicContactSampling => {
-                        let prediction = h * na::convert::<_, math::Real>(0.5);
-                        let margin = particle_radius * na::convert::<_, math::Real>(0.1);
-                        let collider_pos = collider.position();
-                        let aabb = collider
-                            .shape()
-                            .compute_aabb(&collider_pos)
-                            .loosened(h + prediction);
-                        let mins = rapier_to_salva_vector(aabb.mins);
-                        let maxs = rapier_to_salva_vector(aabb.maxs);
 
-                        for particle in hgrid
-                            .cells_intersecting_aabb(&mins, &maxs)
-                            .flat_map(|e| e.1)
-                        {
-                            match particle {
-                                HGridEntry::FluidParticle(fluid_id, particle_id) => {
-                                    let fluid = &mut fluids[*fluid_id];
+                    boundary
+                        .volumes
+                        .resize(points.len(), na::zero::<math::Real>());
+                }
+                ColliderSampling::DynamicContactSampling => {
+                    let prediction = h * na::convert::<_, math::Real>(0.5);
+                    let margin = particle_radius * na::convert::<_, math::Real>(0.1);
+                    let collider_pos = collider.position();
+                    let aabb = collider
+                        .shape()
+                        .compute_aabb(&collider_pos)
+                        .loosened(h + prediction);
+                    let mins = rapier_to_salva_vector(aabb.mins);
+                    let maxs = rapier_to_salva_vector(aabb.maxs);
 
-                                    // Check interaction groups between this fluid and the boundary.
-                                    // Use the fluid's interaction groups explicitly to mirror checks
-                                    // performed elsewhere in the codebase.
-                                    let fluid_groups = fluid.interaction_groups;
-                                    let boundary_groups = boundary.interaction_groups;
+                    for particle in hgrid
+                        .cells_intersecting_aabb(&mins, &maxs)
+                        .flat_map(|e| e.1)
+                    {
+                        match particle {
+                            HGridEntry::FluidParticle(fluid_id, particle_id) => {
+                                let fluid = &mut fluids[*fluid_id];
 
-                                    if !fluid_groups.test(boundary_groups) {
-                                        continue;
-                                    }
+                                // Check interaction groups between this fluid and the boundary.
+                                // Use the fluid's interaction groups explicitly to mirror checks
+                                // performed elsewhere in the codebase.
+                                let fluid_groups = fluid.interaction_groups;
+                                let boundary_groups = boundary.interaction_groups;
 
-                                    let particle_pos = fluid.positions[*particle_id]
-                                        + fluid.velocities[*particle_id] * timestep.dt();
-                                    let rapier_particle_pos = salva_to_rapier_vector(particle_pos);
+                                if !fluid_groups.test(boundary_groups) {
+                                    continue;
+                                }
 
-                                    if aabb.contains_local_point(rapier_particle_pos) {
-                                        let (proj, feature) =
-                                            collider.shape().project_point_and_get_feature(
-                                                &collider_pos,
-                                                rapier_particle_pos,
-                                            );
+                                let particle_pos = fluid.positions[*particle_id]
+                                    + fluid.velocities[*particle_id] * timestep.dt();
+                                let rapier_particle_pos = salva_to_rapier_vector(particle_pos);
 
-                                        let dpt = particle_pos - rapier_to_salva_vector(proj.point);
+                                if aabb.contains_local_point(rapier_particle_pos) {
+                                    let (proj, feature) =
+                                        collider.shape().project_point_and_get_feature(
+                                            &collider_pos,
+                                            rapier_particle_pos,
+                                        );
 
-                                        if let Some((normal, depth)) = Unit::try_new_and_get(
-                                            dpt,
-                                            math::Real::default_epsilon(),
-                                        ) {
-                                            if proj.is_inside {
-                                                fluid.positions[*particle_id] -=
-                                                    *normal * (depth + margin);
+                                    let dpt = particle_pos - rapier_to_salva_vector(proj.point);
 
-                                                let vel_err =
-                                                    normal.dot(&fluid.velocities[*particle_id]);
+                                    if let Some((normal, depth)) =
+                                        Unit::try_new_and_get(dpt, math::Real::default_epsilon())
+                                    {
+                                        if proj.is_inside {
+                                            fluid.positions[*particle_id] -=
+                                                *normal * (depth + margin);
 
-                                                if vel_err > na::zero::<math::Real>() {
-                                                    fluid.velocities[*particle_id] -=
-                                                        *normal * vel_err;
-                                                }
-                                            } else if depth > h + prediction {
-                                                continue;
+                                            let vel_err =
+                                                normal.dot(&fluid.velocities[*particle_id]);
+
+                                            if vel_err > na::zero::<math::Real>() {
+                                                fluid.velocities[*particle_id] -= *normal * vel_err;
                                             }
+                                        } else if depth > h + prediction {
+                                            continue;
                                         }
-
-                                        let velocity =
-                                            body.map(|b| b.velocity_at_point(proj.point));
-
-                                        boundary.velocities.push(rapier_to_salva_vector(
-                                            velocity.unwrap_or(RapierVector::ZERO),
-                                        ));
-                                        boundary.positions.push(rapier_to_salva_vector(proj.point));
-                                        boundary.volumes.push(na::zero::<math::Real>());
-                                        coupling.features.push(feature);
                                     }
+
+                                    let velocity = body.map(|b| b.velocity_at_point(proj.point));
+
+                                    boundary.velocities.push(rapier_to_salva_vector(
+                                        velocity.unwrap_or(RapierVector::ZERO),
+                                    ));
+                                    boundary.positions.push(rapier_to_salva_vector(proj.point));
+                                    boundary.volumes.push(na::zero::<math::Real>());
+                                    coupling.features.push(feature);
                                 }
-                                HGridEntry::BoundaryParticle(..) => {
-                                    // Not yet implemented.
-                                }
+                            }
+                            HGridEntry::BoundaryParticle(..) => {
+                                // Not yet implemented.
                             }
                         }
                     }
                 }
-
-                boundary.clear_forces(true);
             }
-        }
+
+            boundary.clear_forces(true);
+            true
+        });
     }
 
     fn transmit_forces(
@@ -405,5 +408,47 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "dim2"))]
+mod tests {
+    use super::*;
+    use crate::object::{Boundary, Fluid};
+    use rapier::prelude::*;
+
+    #[test]
+    fn removed_collider_leaves_no_boundary_in_the_grid() {
+        let mut pipeline = FluidsPipeline::new(0.05, 2.0);
+        let mut bodies = RigidBodySet::new();
+        let mut colliders = ColliderSet::new();
+        let wall = colliders.insert(ColliderBuilder::ball(0.1));
+        let world = &mut pipeline.liquid_world;
+        let _ = world.add_fluid(Fluid::new(
+            vec![math::Vector::new(0.15, 0.0)],
+            0.05,
+            1000.0,
+            Default::default(),
+        ));
+        let boundary = world.add_boundary(Boundary::new(vec![], Default::default()));
+        let _ = pipeline.coupling.register_coupling(
+            boundary,
+            wall,
+            ColliderSampling::DynamicContactSampling,
+        );
+        pipeline.step(&RapierVector::ZERO, 0.01, &colliders, &mut bodies);
+        assert!(pipeline.liquid_world.boundaries()[boundary].num_particles() > 0);
+        let _ = colliders.remove(
+            wall,
+            &mut IslandManager::new(),
+            &mut bodies,
+            &mut SoftBodySet::new(),
+            true,
+        );
+        let next = colliders.insert(ColliderBuilder::ball(0.1));
+        assert_ne!(wall, next);
+        pipeline.step(&RapierVector::ZERO, 0.01, &colliders, &mut bodies);
+        assert_eq!(pipeline.liquid_world.boundaries().len(), 0);
+        assert!(pipeline.coupling.entries.is_empty());
     }
 }
