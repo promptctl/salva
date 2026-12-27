@@ -14,8 +14,10 @@ use {
 };
 
 /// The physics world for simulating fluids with boundaries.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct LiquidWorld {
     /// Performance counters of the whole fluid simulation engine.
+    #[cfg_attr(feature = "snapshot", serde(skip, default = "Counters::new"))]
     pub counters: Counters,
     nsubsteps_since_sort: usize,
     particle_radius: Real,
@@ -23,8 +25,10 @@ pub struct LiquidWorld {
     fluids: FluidSet,
     boundaries: BoundarySet,
     solver: Box<dyn PressureSolver + Send + Sync>,
+    #[cfg_attr(feature = "snapshot", serde(skip, default = "ContactManager::new"))]
     contact_manager: ContactManager,
     timestep_manager: TimestepManager,
+    #[cfg_attr(feature = "snapshot", serde(with = "crate::snapshot::grid"))]
     hgrid: HGrid<HGridEntry>,
     /// Coefficient applied when transmitting forces from fluids to coupled rigid bodies.
     /// A value of 1.0 applies full force, 0.5 applies half force, etc.

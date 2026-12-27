@@ -5,13 +5,13 @@ use crate::solver::{DFSPHSolver, DfsphParameters, PressureSolver};
 use crate::TimestepManager;
 use crate::{math, LiquidWorld};
 use approx::AbsDiffEq;
+use indexmap::IndexMap;
 use na::Unit;
 use rapier::dynamics::RigidBodySet;
 use rapier::geometry::{ColliderHandle, ColliderSet};
 use rapier::math::Vector as RapierVector;
 use rapier::parry::bounding_volume::BoundingVolume;
 use rapier::parry::shape::FeatureId;
-use std::collections::HashMap;
 use std::sync::RwLock;
 
 #[cfg(feature = "dim2")]
@@ -35,6 +35,7 @@ fn rapier_to_salva_vector(v: RapierVector) -> math::Vector<math::Real> {
 }
 
 /// Pipeline for particle-based fluid simulation.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct FluidsPipeline {
     // FIXME: keep these public?
     /// The liquid world responsible for the actual fluid simulation.
@@ -152,6 +153,7 @@ impl FluidsPipeline {
 }
 
 /// The way a collider is coupled to a boundary object.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub enum ColliderSampling {
     /// The collider shape is approximated with the given sample points in local-space.
     ///
@@ -162,23 +164,26 @@ pub enum ColliderSampling {
     DynamicContactSampling,
 }
 
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct ColliderCouplingEntry {
     pub sampling_method: ColliderSampling,
     pub boundary: BoundaryHandle,
+    #[cfg_attr(feature = "snapshot", serde(skip))]
     features: Vec<FeatureId>,
 }
 
 /// Structure managing all the coupling between colliders from rapier with boundaries and fluids from salva.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct ColliderCouplingSet {
-    /// The hashmap containing mappings from ColliderHandle to ColliderCouplingEntry
-    pub entries: HashMap<ColliderHandle, ColliderCouplingEntry>,
+    /// Registration order determines the order of projections and reaction impulses.
+    pub entries: IndexMap<ColliderHandle, ColliderCouplingEntry>,
 }
 
 impl ColliderCouplingSet {
     /// Create a new collider coupling manager.
     pub fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: IndexMap::new(),
         }
     }
 
@@ -208,7 +213,7 @@ impl ColliderCouplingSet {
     /// Note that this does not remove the boundary itself from the liquid world.
     /// Returns the handle of the boundary this collider was coupled with.
     pub fn unregister_coupling(&mut self, collider: ColliderHandle) -> Option<BoundaryHandle> {
-        let deleted = self.entries.remove(&collider);
+        let deleted = self.entries.shift_remove(&collider);
         deleted.map(|e| e.boundary)
     }
 

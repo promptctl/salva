@@ -15,7 +15,8 @@ edition = "2021"
 default = [ "dim3", "f64" ]
 dim3 = [ ]
 f64 = [ ]
-parallel = [ "rayon" ]
+parallel = [ "rayon", "indexmap/rayon" ]
+snapshot = [ "rapier", "rapier3d-f64/serde-serialize", "dep:serde", "nalgebra/serde-serialize", "bitflags/serde", "indexmap/serde" ]
 rapier = [ "parry", "rapier3d-f64" ]
 sampling = [ "rapier" ]
 rapier-testbed = [ "rapier", "rapier_testbed3d-f64", "kiss3d" ]
@@ -34,6 +35,8 @@ required-features = [ "dim3", "f64" ]
 
 [dependencies]
 web-time = "1"
+indexmap = "2"
+serde = { version = "1", features = ["derive"], optional = true }
 approx = "0.5"
 num-traits = "0.2"
 fnv = "1.0"
@@ -49,3 +52,6 @@ rapier_testbed3d-f64 = { version = "0.36.1", optional = true }
 kiss3d = { version = "0.45", optional = true }
 
 bitflags = "2"
+
+[dev-dependencies]
+bincode = "1"

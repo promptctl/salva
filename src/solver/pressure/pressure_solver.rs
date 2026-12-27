@@ -6,7 +6,7 @@ use crate::solver::DfsphParameters;
 use crate::TimestepManager;
 
 /// Trait implemented by pressure solvers.
-pub trait PressureSolver {
+pub trait PressureSolver: std::any::Any {
     /// Current DFSPH tuning parameters, if this solver is DFSPH.
     fn dfsph_parameters(&self) -> Option<DfsphParameters> {
         None

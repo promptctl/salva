@@ -7,7 +7,7 @@ use crate::TimestepManager;
 ///
 /// This includes all non-pressure forces internal to a same fluid, or acting
 /// between a fluid and a boundary.
-pub trait NonPressureForce: Send + Sync {
+pub trait NonPressureForce: Send + Sync + std::any::Any {
     /// Compute and applies the non-pressure forces to the given fluid.
     ///
     /// The force application should result in adding accelerations to the

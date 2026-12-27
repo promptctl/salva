@@ -1,5 +1,6 @@
 use fnv::FnvHasher;
-use std::collections::HashMap;
+// Contact sums follow insertion order, even after a larger, earlier grid was cleared.
+use indexmap::IndexMap;
 
 use crate::math::{Real, Vector, DIM};
 
@@ -19,7 +20,7 @@ impl BuildHasher for DeterministicState {
 /// A grid based on spacial hashing.
 #[derive(PartialEq, Debug, Clone)]
 pub struct HGrid<T> {
-    cells: HashMap<Vector<i64>, Vec<T>, DeterministicState>,
+    cells: IndexMap<Vector<i64>, Vec<T>, DeterministicState>,
     cell_width: Real,
 }
 
@@ -27,7 +28,7 @@ impl<T> HGrid<T> {
     /// Initialize a grid where each cell has the width `cell_width`.
     pub fn new(cell_width: Real) -> Self {
         Self {
-            cells: HashMap::with_hasher(DeterministicState),
+            cells: IndexMap::with_hasher(DeterministicState),
             cell_width,
         }
     }
@@ -77,7 +78,7 @@ impl<T> HGrid<T> {
     }
 
     /// The underlying hash map of this spacial grid.
-    pub fn inner_table(&self) -> &HashMap<Vector<i64>, Vec<T>, DeterministicState> {
+    pub fn inner_table(&self) -> &IndexMap<Vector<i64>, Vec<T>, DeterministicState> {
         &self.cells
     }
 
@@ -195,6 +196,23 @@ impl Iterator for CellRangeIterator {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn retained_capacity_cannot_reorder_cell_visits() {
+        use super::{HGrid, Real, Vector};
+        let visit = |capacity| {
+            let mut grid = HGrid::new(1.0);
+            for i in 0..capacity {
+                grid.insert(&(Vector::x() * i as Real), i);
+            }
+            grid.clear();
+            for i in 0..20 {
+                grid.insert(&(Vector::x() * i as Real), i);
+            }
+            grid.cells().map(|(_, v)| v[0]).collect::<Vec<_>>()
+        };
+        assert_eq!(visit(0), visit(512));
+    }
+
     #[test]
     #[cfg(feature = "dim2")]
     fn grid_neighbor_iterator() {

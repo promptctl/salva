@@ -7,6 +7,7 @@ use crate::math::Real;
 use crate::object::Fluid;
 
 /// Structure responsible for regulating the timestep length of the simulation.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimestepManager {
     cfl_coeff: Real,
     min_num_substeps: u32,

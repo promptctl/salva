@@ -10,6 +10,7 @@ use crate::TimestepManager;
 
 #[derive(Clone)]
 /// Implements the viscosity model introduced with the XSPH method.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct XSPHViscosity {
     /// The viscosity coefficient when interacting with boundaries.
     pub boundary_viscosity_coefficient: Real,

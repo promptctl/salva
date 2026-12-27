@@ -9,6 +9,7 @@ use super::interaction_groups::InteractionGroups;
 /// A fluid object.
 ///
 /// A fluid object is composed of movable particles with additional properties like viscosity.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct Fluid {
     /// Nonpressure forces this fluid is subject to.
     pub nonpressure_forces: Vec<Box<dyn NonPressureForce>>,
@@ -201,6 +202,7 @@ impl Fluid {
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 /// The unique identifier of a boundary object.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct FluidHandle(ContiguousArenaIndex);
 /// The set of all fluid objects.
 pub type FluidSet = ContiguousArena<FluidHandle, Fluid>;

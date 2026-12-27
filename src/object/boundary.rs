@@ -8,6 +8,7 @@ use super::interaction_groups::InteractionGroups;
 /// A boundary object.
 ///
 /// A boundary object is composed of static particles, or of particles coupled with non-fluid bodies.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct Boundary {
     /// The world-space position of the boundary particles.
     pub positions: Vec<Vector<Real>>,
@@ -86,6 +87,7 @@ impl Boundary {
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 /// The unique identifier of a boundary object.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct BoundaryHandle(ContiguousArenaIndex);
 /// A set of all boundary objects.
 pub type BoundarySet = ContiguousArena<BoundaryHandle, Boundary>;

@@ -1,3 +1,7 @@
+// Rapier retains the generation counter and free-list order across serialization.
+#[cfg(feature = "snapshot")]
+use crate::rapier::data::{Arena, Index};
+#[cfg(not(feature = "snapshot"))]
 use generational_arena::{Arena, Index};
 use std::marker::PhantomData;
 
@@ -9,6 +13,7 @@ pub type ContiguousArenaIndex = Index;
 ///
 /// The goal of this structure is to have unique identifiers for elements
 /// stored contiguously on a `Vec`.
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct ContiguousArena<Idx, T> {
     objects: Vec<T>,
     rev_indices: Vec<Index>,

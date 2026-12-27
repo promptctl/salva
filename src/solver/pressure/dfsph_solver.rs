@@ -15,6 +15,7 @@ use crate::TimestepManager;
 
 /// Tuning parameters for the DFSPH solver.
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct DfsphParameters {
     /// Minimum number of pressure iterations.
     pub min_pressure_iter: usize,

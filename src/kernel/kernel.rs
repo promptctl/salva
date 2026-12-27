@@ -3,7 +3,7 @@ use approx::AbsDiffEq;
 use na::Unit;
 
 /// Kernel functions for performing approximations within the PBF/SPH methods.
-pub trait Kernel: Send + Sync {
+pub trait Kernel: Send + Sync + 'static {
     /// Evaluates the kernel for the given scalar `r` and the reference support length `h`.
     fn scalar_apply(r: Real, h: Real) -> Real;
     /// Evaluates the kernel derivative for the given scalar `r` and the reference support length `h`.

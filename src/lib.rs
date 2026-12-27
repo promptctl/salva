@@ -105,6 +105,8 @@ pub mod object;
 #[cfg(feature = "sampling")]
 pub mod sampling;
 pub mod solver;
+#[cfg(feature = "snapshot")]
+mod snapshot;
 mod timestep_manager;
 pub(crate) mod z_order;
 
