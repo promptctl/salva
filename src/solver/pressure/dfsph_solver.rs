@@ -472,12 +472,16 @@ where
     }
 
     fn update_positions(&mut self, timestep: &TimestepManager, fluids: &mut [Fluid]) {
-        for (fluid, velocity_changes) in fluids.iter_mut().zip(self.velocity_changes.iter()) {
+        // Commit advection with the position. The next boundary sampling reads
+        // Fluid velocities, and a removed fluid's slot may already be reused.
+        for (fluid, velocity_changes) in fluids.iter_mut().zip(self.velocity_changes.iter_mut()) {
             par_iter_mut!(fluid.positions)
-                .zip(par_iter!(fluid.velocities))
-                .zip(par_iter!(velocity_changes))
+                .zip(par_iter_mut!(fluid.velocities))
+                .zip(par_iter_mut!(velocity_changes))
                 .for_each(|((pos, vel), delta)| {
-                    *pos += (*vel + delta) * timestep.dt();
+                    *vel += *delta;
+                    *pos += *vel * timestep.dt();
+                    delta.fill(na::zero::<Real>());
                 })
         }
     }
@@ -777,5 +781,25 @@ where
         self.pressure_solve(timestep, contact_manager, fluids, boundaries);
         self.update_positions(timestep, fluids);
         counters.solver.pressure_resolution_time.pause();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LiquidWorld;
+
+    #[test]
+    fn advection_belongs_to_the_fluid_even_when_its_slot_is_reused() {
+        let solver: DFSPHSolver = DFSPHSolver::new();
+        let mut world = LiquidWorld::new(solver, 0.05, 2.0, 1.0);
+        let drop = || Fluid::new(vec![Vector::zeros()], 0.05, 1000.0, Default::default());
+        let first = world.add_fluid(drop());
+        world.step(0.25, &Vector::y());
+        let removed = world.remove_fluid(first).unwrap();
+        assert_eq!(removed.velocities[0], Vector::y() * 0.25);
+        let second = world.add_fluid(drop());
+        world.step(0.25, &Vector::zeros());
+        assert_eq!(world.fluids()[second].positions[0], Vector::zeros());
     }
 }
